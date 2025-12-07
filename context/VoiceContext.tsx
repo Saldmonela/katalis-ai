@@ -77,9 +77,25 @@ async function processVoice(audioBlob: Blob): Promise<{ transcript: string; pars
 }
 
 // Normalize units for sales (piece, pc → pcs)
+// IMPORTANT: Bulk units (kg, ltr, gr) should NOT be converted to pcs
 function normalizeUnitForSale(unit: string | null): string {
   if (!unit) return 'pcs';
   const normalized = unit.toLowerCase().trim();
+
+  // Preserve bulk units - these are primary units for curah products
+  const bulkUnits = ['kg', 'gr', 'ltr', 'ml', 'kilo', 'kilogram', 'gram', 'liter', 'ons'];
+  if (bulkUnits.includes(normalized)) {
+    // Normalize variations to standard form
+    const bulkNormalize: Record<string, string> = {
+      'kilo': 'kg',
+      'kilogram': 'kg',
+      'gram': 'gr',
+      'liter': 'ltr',
+    };
+    return bulkNormalize[normalized] || normalized;
+  }
+
+  // For packaged products, normalize to pcs or standard units
   const unitMap: Record<string, string> = {
     'piece': 'pcs',
     'pieces': 'pcs',
@@ -96,32 +112,38 @@ function normalizeUnitForSale(unit: string | null): string {
 
 // Enrich transactions with prices from stock (for sales)
 function enrichTransactionsWithPrices(
-  parsed: ParsedVoiceResult, 
+  parsed: ParsedVoiceResult,
   getStockByName: (name: string) => ReturnType<typeof useStockStore.getState>['stocks'][number] | undefined
 ): ParsedVoiceResult {
   if (parsed.type !== 'sale' || !parsed.transactions) return parsed;
-  
+
   const packUnits = ['dus', 'pak', 'box', 'karton', 'lusin', 'krat', 'peti'];
-  
+
   const enrichedTransactions = parsed.transactions.map(item => {
     if (!item.item_name) return item;
-    
+
     const stock = getStockByName(item.item_name);
     const normalizedUnit = normalizeUnitForSale(item.unit);
     const isPack = packUnits.includes(normalizedUnit);
-    
+
     let pricePerUnit = item.price_per_unit;
-    
+
     // Only look up price if not provided
     if (pricePerUnit === null && stock) {
-      pricePerUnit = isPack 
+      pricePerUnit = isPack
         ? (stock.sell_per_pack ?? stock.sell_per_unit ?? null)
         : (stock.sell_per_unit ?? null);
     }
-    
+
     const qty = item.quantity || 1;
-    const total = pricePerUnit ? qty * pricePerUnit : 0;
-    
+
+    // IMPORTANT: Preserve existing total_amount if set by AI (e.g., "totalnya 65 ribu")
+    // Only calculate if pricePerUnit exists AND item.total_amount is not already set
+    let total = item.total_amount;
+    if (pricePerUnit && !item.total_amount) {
+      total = qty * pricePerUnit;
+    }
+
     return {
       ...item,
       unit: normalizedUnit,
@@ -130,9 +152,7 @@ function enrichTransactionsWithPrices(
       total_amount: total,
     };
   });
-  
-  const totalAmount = enrichedTransactions.reduce((sum, t) => sum + (t.total_amount || 0), 0);
-  
+
   return {
     ...parsed,
     transactions: enrichedTransactions,
@@ -142,7 +162,7 @@ function enrichTransactionsWithPrices(
 export function VoiceProvider({ children }: { children: ReactNode }) {
   const { state, startRecording, stopRecording, resetState, setProcessing, setError } = useVoiceRecorder();
   const { addTransaction } = useTransactionStore();
-  const { addStock, getStockByName } = useStockStore();
+  const { addStock, getStockByName, updateStockPrice } = useStockStore();
 
   const [showModal, setShowModal] = useState(false);
   const [currentResult, setCurrentResult] = useState<{ transcript: string; parsed: ParsedVoiceResult } | null>(null);
@@ -165,10 +185,10 @@ export function VoiceProvider({ children }: { children: ReactNode }) {
 
     try {
       const result = await processVoice(audioBlob);
-      
+
       // Enrich transactions with prices from stock (for sales)
       const enrichedParsed = enrichTransactionsWithPrices(result.parsed, getStockByName);
-      
+
       setCurrentResult({
         transcript: result.transcript,
         parsed: enrichedParsed,
@@ -187,6 +207,13 @@ export function VoiceProvider({ children }: { children: ReactNode }) {
       if (currentResult.parsed.type === 'stock_add' && currentResult.parsed.stock) {
         addStock(currentResult.parsed);
         toast.success('Stok berhasil ditambahkan!');
+      } else if (currentResult.parsed.type === 'price_update' && currentResult.parsed.stock) {
+        const updated = updateStockPrice(currentResult.parsed);
+        if (updated) {
+          toast.success('Harga berhasil diupdate!');
+        } else {
+          toast.error('Barang tidak ditemukan. Pastikan nama barang sudah ada di stok.');
+        }
       } else {
         addTransaction(currentResult.parsed);
         toast.success('Transaksi berhasil disimpan!');
@@ -195,7 +222,7 @@ export function VoiceProvider({ children }: { children: ReactNode }) {
     setShowModal(false);
     setCurrentResult(null);
     resetState();
-  }, [currentResult, addTransaction, addStock, resetState]);
+  }, [currentResult, addTransaction, addStock, updateStockPrice, resetState]);
 
   const handleCancel = useCallback(() => {
     setShowModal(false);

@@ -11,6 +11,7 @@ interface StockStore {
   updateStock: (id: string, updates: Partial<StockItem>) => void;
   deleteStock: (id: string) => void;
   updateStockFromTransaction: (itemName: string, quantity: number, type: 'sale' | 'purchase', unit?: string, price?: number, unitsPerPack?: number) => void;
+  updateStockPrice: (result: ParsedVoiceResult) => boolean; // Returns true if stock found and updated
   getStockByName: (name: string) => StockItem | undefined;
   getAllStocks: () => StockItem[];
   getLowStocks: () => StockItem[];
@@ -65,6 +66,25 @@ function isPackUnit(unit: string): boolean {
   return packUnits.includes(normalized);
 }
 
+// Helper: Check if unit is bulk weight/volume type (kg, ltr, gr, etc.)
+// These units should NOT be converted to pcs - they are the primary unit
+function isBulkUnit(unit: string): boolean {
+  const bulkUnits = ['kg', 'gr', 'ltr', 'ml', 'kilo', 'kilogram', 'gram', 'liter', 'ons', 'kuintal'];
+  const normalized = normalizeUnit(unit);
+  return bulkUnits.includes(normalized);
+}
+
+// Helper: Determine the appropriate small unit based on product type
+function determineUnitUnit(unit: string): string {
+  const normalizedUnit = normalizeUnit(unit);
+  // If it's a bulk unit (kg, ltr, etc.), use that as the unit_unit
+  if (isBulkUnit(normalizedUnit)) {
+    return normalizedUnit;
+  }
+  // Otherwise default to pcs for packaged products
+  return 'pcs';
+}
+
 export const useStockStore = create<StockStore>()(
   persist(
     (set, get) => ({
@@ -92,17 +112,17 @@ export const useStockStore = create<StockStore>()(
             // Update existing stock
             const existing = updatedStocks[existingIndex];
             stockId = existing.id;
-            
+
             // Get new units_per_pack if provided
             const newUnitsPerPack = result.stock?.units_per_pack ?? existing.units_per_pack;
             const newModalPerPack = result.stock?.modal_per_pack ?? existing.modal_per_pack;
-            
+
             // Auto-calculate modal_per_unit if we have both values
             let calculatedModalPerUnit = result.stock?.modal_per_unit ?? existing.modal_per_unit;
             if (newUnitsPerPack && newUnitsPerPack > 0 && newModalPerPack && newModalPerPack > 0) {
               calculatedModalPerUnit = Math.round(newModalPerPack / newUnitsPerPack);
             }
-            
+
             updatedStocks[existingIndex] = {
               ...existing,
               quantity: existing.quantity + quantity,
@@ -116,20 +136,20 @@ export const useStockStore = create<StockStore>()(
           } else {
             // Create new stock
             stockId = generateId();
-            
+
             // Get units_per_pack from voice result
             const unitsPerPack = result.stock?.units_per_pack ?? null;
             const modalPerPack = result.stock?.modal_per_pack ?? null;
-            
+
             // Auto-calculate modal_per_unit if we have both values
             let modalPerUnit = result.stock?.modal_per_unit ?? null;
             if (unitsPerPack && unitsPerPack > 0 && modalPerPack && modalPerPack > 0) {
               modalPerUnit = Math.round(modalPerPack / unitsPerPack);
             }
-            
+
             // Calculate small unit quantity if units_per_pack is available
             const smallUnitQuantity = unitsPerPack ? quantity * unitsPerPack : null;
-            
+
             const newStock: StockItem = {
               id: stockId,
               name: itemName,
@@ -137,8 +157,8 @@ export const useStockStore = create<StockStore>()(
               quantity,
               small_unit_quantity: smallUnitQuantity,
               unit,
-              pack_unit: isPackUnit(unit) ? unit : 'pcs',
-              unit_unit: 'pcs',
+              pack_unit: isPackUnit(unit) ? unit : (isBulkUnit(unit) ? unit : 'pcs'),
+              unit_unit: determineUnitUnit(unit),
               units_per_pack: unitsPerPack,
               modal_per_pack: modalPerPack,
               modal_per_unit: modalPerUnit,
@@ -151,13 +171,14 @@ export const useStockStore = create<StockStore>()(
             updatedStocks.push(newStock);
           }
 
-          // Record movement
+          // Record movement - determine type based on quantity sign
+          const isAdding = quantity >= 0;
           const movement: StockMovement = {
             id: generateId(),
             stock_id: stockId,
-            type: 'in',
-            quantity,
-            reason: 'Tambah stok manual',
+            type: isAdding ? 'in' : 'out',
+            quantity: Math.abs(quantity), // Store absolute value
+            reason: isAdding ? 'Tambah stok manual' : 'Kurangi stok manual',
             reference_id: null,
             created_at: now,
           };
@@ -192,35 +213,35 @@ export const useStockStore = create<StockStore>()(
 
             // Determine which price field to update based on unit type
             const isPack = isPackUnit(normalizedUnit);
-            
+
             // Calculate modal_per_unit if we have pack price and units_per_pack
             const effectiveUnitsPerPack = unitsPerPack || existing.units_per_pack;
             const calculatedModalPerUnit = (type === 'purchase' && isPack && price && effectiveUnitsPerPack)
               ? Math.round(price / effectiveUnitsPerPack)
               : existing.modal_per_unit;
-            
+
             // Update small_unit_quantity for sales - decrease by qty (in small units)
             // For pack sales, multiply by units_per_pack; for unit sales, use qty directly
             let newSmallUnitQty = existing.small_unit_quantity;
             if (existing.small_unit_quantity !== null) {
               if (type === 'sale') {
-                const unitsToSubtract = isPack && effectiveUnitsPerPack 
-                  ? quantity * effectiveUnitsPerPack 
+                const unitsToSubtract = isPack && effectiveUnitsPerPack
+                  ? quantity * effectiveUnitsPerPack
                   : quantity;
                 newSmallUnitQty = Math.max(0, existing.small_unit_quantity - unitsToSubtract);
               } else if (type === 'purchase') {
-                const unitsToAdd = isPack && effectiveUnitsPerPack 
-                  ? quantity * effectiveUnitsPerPack 
+                const unitsToAdd = isPack && effectiveUnitsPerPack
+                  ? quantity * effectiveUnitsPerPack
                   : quantity;
                 newSmallUnitQty = existing.small_unit_quantity + unitsToAdd;
               }
             }
-            
+
             // Calculate new pack quantity from small_unit_quantity
             const newPackQty = (newSmallUnitQty !== null && effectiveUnitsPerPack)
               ? Math.floor(newSmallUnitQty / effectiveUnitsPerPack)
               : newQuantity;
-            
+
             updatedStocks[existingIndex] = {
               ...existing,
               quantity: newPackQty,
@@ -240,16 +261,16 @@ export const useStockStore = create<StockStore>()(
             if (type === 'purchase') {
               stockId = generateId();
               const isPack = isPackUnit(normalizedUnit);
-              
+
               // Calculate modal_per_unit from pack price and units_per_pack
               const calculatedModalPerUnit = (isPack && price && unitsPerPack)
                 ? Math.round(price / unitsPerPack)
                 : null;
-              
+
               // Determine pack_unit and unit_unit based on transaction unit
-              const packUnit = isPack ? normalizedUnit : 'pcs';
-              const unitUnit = 'pcs';
-              
+              const packUnit = isPack ? normalizedUnit : (isBulkUnit(normalizedUnit) ? normalizedUnit : 'pcs');
+              const unitUnit = determineUnitUnit(normalizedUnit);
+
               const newStock: StockItem = {
                 id: stockId,
                 name: itemName,
@@ -280,8 +301,8 @@ export const useStockStore = create<StockStore>()(
                 quantity: 0,
                 small_unit_quantity: null,
                 unit,
-                pack_unit: isPack ? unit : 'pcs',
-                unit_unit: 'pcs',
+                pack_unit: isPack ? unit : (isBulkUnit(unit) ? unit : 'pcs'),
+                unit_unit: determineUnitUnit(unit),
                 units_per_pack: null,
                 modal_per_pack: null,
                 modal_per_unit: null,
@@ -318,6 +339,48 @@ export const useStockStore = create<StockStore>()(
         return get().stocks.find(s => s.normalized_name === normalizedName);
       },
 
+      updateStockPrice: (result: ParsedVoiceResult) => {
+        if (result.type !== 'price_update' || !result.stock?.item_name) return false;
+
+        const itemName = result.stock.item_name;
+        const normalizedName = normalizeItemName(itemName);
+        const now = new Date().toISOString();
+
+        const existingStock = get().stocks.find(s => s.normalized_name === normalizedName);
+        if (!existingStock) return false;
+
+        // Build price updates from the parsed result
+        const priceUpdates: Partial<StockItem> = {};
+
+        if (result.stock.sell_per_unit !== null && result.stock.sell_per_unit !== undefined) {
+          priceUpdates.sell_per_unit = result.stock.sell_per_unit;
+        }
+        if (result.stock.sell_per_pack !== null && result.stock.sell_per_pack !== undefined) {
+          priceUpdates.sell_per_pack = result.stock.sell_per_pack;
+        }
+        if (result.stock.modal_per_unit !== null && result.stock.modal_per_unit !== undefined) {
+          priceUpdates.modal_per_unit = result.stock.modal_per_unit;
+        }
+        if (result.stock.modal_per_pack !== null && result.stock.modal_per_pack !== undefined) {
+          priceUpdates.modal_per_pack = result.stock.modal_per_pack;
+          // Auto-calculate modal_per_unit if units_per_pack exists
+          if (existingStock.units_per_pack && existingStock.units_per_pack > 0) {
+            priceUpdates.modal_per_unit = Math.round(result.stock.modal_per_pack / existingStock.units_per_pack);
+          }
+        }
+
+        // Apply updates
+        set((state) => ({
+          stocks: state.stocks.map(s =>
+            s.id === existingStock.id
+              ? { ...s, ...priceUpdates, updated_at: now }
+              : s
+          ),
+        }));
+
+        return true;
+      },
+
       getAllStocks: () => {
         return get().stocks;
       },
@@ -339,20 +402,22 @@ export const useStockStore = create<StockStore>()(
         // Get the stock item name before deleting
         const stock = get().stocks.find(s => s.id === id);
         const normalizedName = stock ? normalizeItemName(stock.name) : null;
-        
+
         // Delete stock and movements
         set((state) => ({
           stocks: state.stocks.filter(s => s.id !== id),
           movements: state.movements.filter(m => m.stock_id !== id),
         }));
-        
+
         // Cascade delete related transactions from TransactionStore
+        // Using dynamic import to avoid circular dependency
         if (normalizedName) {
-          const transactionStore = require('./useTransactionStore').useTransactionStore;
+          // eslint-disable-next-line @typescript-eslint/no-require-imports
+          const { useTransactionStore: transactionStore } = require('./useTransactionStore');
           transactionStore.setState((state: { transactions: Transaction[] }) => ({
             transactions: state.transactions.filter((t: Transaction) => {
               // Check if any item in the transaction matches the deleted stock
-              const hasMatchingItem = t.items.some((item: TransactionItem) => 
+              const hasMatchingItem = t.items.some((item: TransactionItem) =>
                 normalizeItemName(item.item_name) === normalizedName
               );
               return !hasMatchingItem;
